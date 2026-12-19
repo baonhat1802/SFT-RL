@@ -18,6 +18,10 @@ của bảng là **GRPO-only** (full FT 22,3 ± 1,5; LoRA 21,9 ± 0,8), không p
 | GRPO | full FT, lr 1e-6, ckpt-1800 | 512 | 0,0 | 23,3 | 53,1 | 15,3 | 19,7 | 22,3 ± 1,5 | 14,3 |
 | SFT→GRPO | full FT, ckpt-1400 | 512 | 2,2 | 16,7 | 43,7 | 9,4 | 12,8 | 17,0 ± 2,2 | 55,3 |
 
+**Baseline 3B của mình (Qwen2.5-3B, đợt molab 11/2026, curated, seed 1; chấm 18/12 bằng eval_bridge n = 4 trên VM L4 đã xoá;
+kết quả `experiments/molab_baselines_eval/`):** SFT 13,0 @512 / 13,0 @2048; SFT→GRPO 13,6 @512 / 13,8 @2048 (cắt 1,6% / 0%) —
+dưới cả model gốc (16,8 / 26,4) và GRPO (17,9 / 32,3). Cấu hình khác Protocol A: LoRA r64, train @4096, GRPO 1 epoch.
+
 Đọc bảng: GRPO-only@512 (22,3) ≈ Base@2048 (22,9) — phần lớn lợi ích GRPO là **viết gọn để khỏi bị cắt** (66,6% → 14,3%).
 
 ## Cách chấm của mình vs của nhóm (điểm neo)

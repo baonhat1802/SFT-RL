@@ -1,0 +1,50 @@
+{
+  "model": "/home/phu-quynguyen-lam/hf/hub/models--PhuQuy23TNT1--capstone-curated-sft-seed1/snapshots/ad88fa44a40368dedc85c4bdb6f2d949f38df690/merged_bf16",
+  "adapter": null,
+  "max_tokens": 512,
+  "n": 4,
+  "budget_includes_prompt": false,
+  "temperature": 0.6,
+  "sets": {
+    "aime24": {
+      "n_q": 30,
+      "mean": 0.8,
+      "std": 1.7,
+      "truncated_pct": 8.3,
+      "mean_tokens": 300.4
+    },
+    "amc23": {
+      "n_q": 40,
+      "mean": 12.5,
+      "std": 3.5,
+      "truncated_pct": 0.0,
+      "mean_tokens": 192.7
+    },
+    "math500": {
+      "n_q": 500,
+      "mean": 33.5,
+      "std": 0.7,
+      "truncated_pct": 0.7,
+      "mean_tokens": 131.3
+    },
+    "minerva_math": {
+      "n_q": 272,
+      "mean": 11.5,
+      "std": 1.0,
+      "truncated_pct": 0.3,
+      "mean_tokens": 155.5
+    },
+    "olympiadbench": {
+      "n_q": 675,
+      "mean": 6.6,
+      "std": 0.6,
+      "truncated_pct": 5.4,
+      "mean_tokens": 231.3
+    }
+  },
+  "DEV": 17.2,
+  "DEV_std": 0.3,
+  "TB": 13.0,
+  "TB_std": 0.6,
+  "truncated_pct": 2.8
+}

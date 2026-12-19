@@ -1,0 +1,1044 @@
+% Bản LaTeX của paper/draft_v0.md (chuyển 18/12). draft_v0.md vẫn là bản gốc để góp ý; sửa nội dung ở đây
+% thì sửa luôn bên md, hoặc từ nay coi file này là bản chính — cần chốt một trong hai.
+% Ghi chú tiếng Việt = comment %, không in ra.
+% Build: latexmk -pdf team10_capstone_report.tex
+
+\documentclass{article}
+\usepackage{iclr2027_conference,times}
+
+\input{math_commands.tex}
+
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{multirow}
+\usepackage{graphicx}
+
+\newcommand{\ystar}{y^{*}}
+\newcommand{\ytil}{\tilde{y}^{*}}
+\newtheorem{proposition}{Proposition}
+
+\setlist{leftmargin=*, itemsep=2pt, topsep=3pt}
+
+\title{Supervised Fine-Tuning on Expert Solutions Optimizes an Implicit Reward That Only Partly Reflects Correctness}
+
+% Tên theo slide bìa của nhóm (thứ tự giữ nguyên). \iclrfinalcopy bỏ header "Under review" và dải số dòng.
+\author{Le Ho Bao Nhat, Dinh Cong Huy Hoang, Nguyen Lam Phu Quy, Nguyen Hong Son \\
+Team 10, GStar Bootcamp 2026}
+
+\iclrfinalcopy
+\begin{document}
+
+\maketitle
+% Ghi đè header của iclr sty (bản final in "Published as a conference paper at ICLR 2027" — không đúng với bài này).
+\lhead{GStar Bootcamp 2026 Capstone Report}
+
+% =====================================================================================================
+\begin{abstract}
+Reinforcement learning with verifiable rewards receives no signal from problems on which every sampled solution fails, and expert
+solutions could fill this gap. Supervised fine-tuning on expert solutions, alone or before reinforcement learning, is the standard
+way to use such data. In the setting studied here, however, where a small base model learns from short solutions written by a
+stronger model, supervised fine-tuning lowers accuracy, and a supervised stage before reinforcement learning ends below
+reinforcement learning alone. To explain this failure, we view supervised fine-tuning as a policy gradient whose implicit reward is
+the likelihood ratio between the expert and the student. This implicit reward splits exactly into a term proportional to the
+verifiable reward and a residual that carries no information about correctness, and gradient measurements show that the residual
+dominates the update on expert solutions. Consequently, an expert solution should enter training with a weight derived from the
+reward rather than with the implicit weight of imitation. We apply this principle with two single-phase methods. Counterfactual
+pairs contrast each expert solution with a copy that differs in one intermediate value, so that the terms of the shared tokens
+cancel and only the correct value is reinforced. Forced Prefix adds the opening of the expert solution to the rollouts of a failed
+problem and weights the supervised loss on this opening by the gain in success rate that the opening produces. Both methods match
+reinforcement learning alone and outperform two-stage training. Finally, an analysis of problems that the model never solves shows
+that an intermediate expert result, inserted into a failed attempt, changes the outcome far more often than an opening hint.
+\end{abstract}
+% Abstract không có số liệu (quy ước cũ). "match reinforcement learning alone" đúng với cả hai bảng: mỗi phương pháp so với
+% GRPO trong chuẩn của chính nó (§5.1).
+
+% =====================================================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Reinforcement learning with verifiable rewards (RLVR) \citep{lambert2024tulu,guo2025deepseekr1}, usually implemented with Group
+Relative Policy Optimization (GRPO) \citep{shao2024deepseekmath}, has become the standard way to improve mathematical reasoning after
+pre-training. For each problem, GRPO samples several solutions and raises the probability of those that score above the group mean.
+As a consequence, the update depends entirely on the model's own successes: when all sampled solutions to a problem are incorrect,
+the group carries no learning signal, and the problem contributes nothing to training \citep{yu2025dapo}.
+
+A natural remedy is to draw on expert solutions, which many training sets provide for every problem, usually through supervised
+fine-tuning (SFT) before RL \citep{guo2025deepseekr1} or mixed with RL \citep{yan2025luffy,fu2025srft}. Whether SFT helps, however,
+depends strongly on the expert data. Distilling long reasoning traces before RL is a strong recipe
+\citep{guo2025deepseekr1,limozin2026sftthenrl}. By contrast, models with 3B parameters or fewer learn poorly from long traces or
+from much larger teachers \citep{li2025small}, a higher score after SFT does not predict a higher score after RL
+\citep{kang2026quagmires}, and SFT before GRPO can lower the final ceiling by narrowing exploration \citep{chen2025sftorrl}. More
+broadly, SFT tends to fit its training data while RL generalizes and forgets less \citep{chu2025sft,shenfeld2026razor}, although
+SFT can match RL when its data are chosen appropriately \citep{rethinking2026sftdata}. The outcome of SFT therefore depends not only
+on whether the expert data are correct, but also on how the expert data relate to the student.
+
+Our setting falls on the unfavourable side of this divide. We train a 3B base model on a dataset in which each problem comes with
+one short solution written by a stronger model. Under these conditions, SFT on the expert solutions lowers accuracy on every benchmark
+in two independent pipelines, and SFT followed by GRPO ends below GRPO alone; a smaller Qwen3-0.6B model shows the same ordering.
+Since the expert solutions are correct, this failure
+calls for an explanation. The studies above document when SFT fails and even propose empirical predictors of the outcome after RL
+\citep{kang2026quagmires}. However, these studies do not explain, at the level of the update itself, why the same recipe succeeds
+with some expert data and fails with others. In this paper, we provide such an explanation, and the explanation covers both cases.
+% Định vị: Kang et al. có đại lượng dự đoán thực nghiệm (loss trên tập giữ ngoài, Pass@large-k) nhưng chưa giải thích ở mức
+% cập nhật. Nếu kịp: so ||g_eps||/||g_SFT|| với đại lượng của Kang et al. ở §3.4.
+
+Our explanation starts from a simple identity. For a student $\pi_\theta$ and expert data drawn from a distribution $q$, the SFT
+gradient $\mathbb{E}_{y\sim q}[\nabla_\theta\log\pi_\theta(y\mid x)]$ equals
+$\mathbb{E}_{y\sim\pi_\theta}[\rho(x,y)\,\nabla_\theta\log\pi_\theta(y\mid x)]$ with $\rho = q/\pi_\theta$, so SFT is a policy
+gradient whose reward is the likelihood ratio $\rho$. Section~\ref{sec:why} shows that $\rho$ splits exactly into a term
+proportional to the verifiable reward and a residual that is uncorrelated with correctness. When $q$ is the student's own
+distribution restricted to correct solutions, the residual is zero and SFT coincides with RL. When $q$ is an expert that conditions
+on information the student lacks, the residual records every other departure of $q$ from $\pi_\theta$, and our gradient
+measurements show that, for the expert data used here, this residual dominates. The same view suggests why imitation succeeds
+elsewhere, since expert data closer to the student's distribution carry a smaller residual.
+
+This diagnosis leads to a simple principle: \emph{an expert solution should enter training with a weight derived from the reward, not
+with the implicit weight $\rho$ that imitation assigns to the solution.} We apply the principle in two complementary ways, both
+added to GRPO within a single training phase. \textbf{Counterfactual pairs} contrast the expert solution with a copy that changes
+one intermediate value; because the two copies share every other token, the terms that carry the residual cancel, and the signal
+concentrates on the values that decide correctness. \textbf{Forced Prefix (FP)} lets the model continue from the opening of the
+expert solution whenever the model fails a problem, and weights the SFT term on this opening by the gain in success rate that the
+opening produces, which turns imitation into advantage-weighted imitation.
+
+\paragraph{Contributions.} (1) An exact decomposition of the SFT gradient into a reward-aligned policy gradient and a residual,
+with gradient measurements showing that the residual dominates for short expert solutions on a small base model. (2) Counterfactual
+pairs, a bounded contrastive objective that trains stably inside GRPO, shortens solutions without a length penalty, and preserves
+accuracy where a placebo pair loses accuracy. (3) Forced Prefix, which matches GRPO, outperforms SFT followed by GRPO, and anneals
+its own supervised signal without a schedule. (4) An analysis of never-solved problems showing that an intermediate expert result,
+inserted into a failed attempt, turns a large share of failures into successes where an opening hint or a placebo does not.
+% Intro và đóng góp chỉ nêu kết quả; điểm yếu để ở §5 và §7.
+
+% =====================================================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Combinations of SFT and RL.} Several works mix SFT and RL in a single stage: LUFFY adds off-policy expert traces to the
+GRPO group \citep{yan2025luffy}, SRFT and ReLIFT interleave or weight the two losses \citep{fu2025srft,ma2025relift}, and HPT
+chooses SFT or RL per problem from rollout outcomes \citep{lv2025hpt}. A recent re-evaluation, however, traces most of the reported
+gains over SFT-then-RL to framework bugs that weaken the SFT stage; once fixed, SFT-then-RL on long reasoning traces outperforms
+LUFFY, ReLIFT and SRFT \citep{limozin2026sftthenrl}. Other studies report that the recipe fails for small models, short expert
+solutions or narrow SFT data \citep{li2025small,kang2026quagmires,chen2025sftorrl}; our setting belongs to this second group.
+% Limozin et al. KHÔNG chạy lại HPT, nên không viết là HPT bị bác bỏ.
+
+\paragraph{Prefix guidance and self-distillation.} BREAD provides an expert prefix when the model fails and trains only the
+continuation with RL \citep{zhang2025bread}; TRAPO trains SFT on a growing prefix under a trust region \citep{trapo2025}; Prefix-RFT
+samples a prefix length \citep{huang2025prefixrft}. Forced Prefix instead sets the SFT weight on the prefix to the gain in success
+rate that the prefix produces on the same problem. Self-distillation methods use the model conditioned on the reference solution as
+a teacher \citep{zhao2026opsd,yang2026rlsd,nath2025guide}; for our base model, the conditioned teacher barely reacts to the
+reference solution (Appendix~\ref{app:teacher}).
+
+\paragraph{Imitation and implicit rewards.} Imitating reference-conditioned text shifts the student away from its own distribution
+\citep{zhang2026dasd,kim2026selfdistill}, and imitation from a demonstrator with privileged information suffers an imitation gap
+\citep{weihs2021imitationgap,swamy2022unobserved}. DFT identifies the implicit reward of SFT as inversely proportional to the
+student's probability \citep{wu2025dft}, and rejection-sampling fine-tuning approximates RL
+\citep{zelikman2022star,yuan2023rft,dong2023raft}. We add an exact split of the implicit reward into a reward-aligned term and a
+residual, and measure the residual. Counterfactual pairs relate to perturbation-based evaluation \citep{lan2026zcp} and to synthetic
+negatives in preference and unlikelihood objectives \citep{rafailov2023dpo,welleck2020unlikelihood}, but use a minimal edit of
+the expert solution so that everything the pair shares cancels.
+% Không trích BRIDGE làm động lực hay mốc.
+
+% =====================================================================================================
+\section{Why Imitating Expert Solutions Hurts}
+\label{sec:why}
+
+\paragraph{Setting.} All experiments train Qwen2.5-3B (base) with LoRA on 8,519 curated MATH problems of levels 3--5, each with one
+expert solution, using a binary reward from a rule-based verifier (Table~\ref{tab:setup} in Appendix~\ref{app:setup}). The expert
+solutions are short: their median length is 115 tokens, against 356--489 tokens for the model's own correct solutions to the same
+problems.
+
+
+% Benchmark cites (nếu cần đặt trong bảng): MATH500 \citep{lightman2024verify}, Minerva \citep{lewkowycz2022minerva},
+% OlympiadBench \citep{he2024olympiadbench}, Math-Verify \citep{mathverify}. Hiện đặt ở §5.1.
+% Hai nhánh dùng hai chuẩn khác nhau (trần token, nguồn ±) — xem §5.1.
+
+\subsection{In this setting, SFT on the expert solutions lowers accuracy}
+\label{sec:sftdrop}
+
+SFT on the expert solutions lowers the mean accuracy of Qwen2.5-3B in both pipelines, from 16.8 to 12.7 at 512 tokens and from
+25.7 to 13.9 at 1,024 tokens (Table~\ref{tab:main}). After SFT, almost no solution is truncated, so the drop is not caused by running
+out of tokens: the model writes short solutions in the manner of the expert, and more of these solutions are incorrect. Moreover, the
+drop does not stem from a defect of the SFT implementation, a concern raised by \citet{limozin2026sftthenrl}: the same SFT code,
+trained instead on the student's own correct solutions, raises accuracy (Section~\ref{sec:measure}). The same ordering appears on
+Qwen3-0.6B, where SFT lowers mean accuracy from 14.4 to 8.1 and SFT followed by GRPO reaches 17.2, below the 21.9 of GRPO alone
+(Appendix~\ref{app:baselines}). On Qwen3.5-2B, SFT leaves MATH500 accuracy almost unchanged, yet the share of training problems on
+which every rollout fails rises from 58\% to 71\%; even there, SFT leaves GRPO with fewer problems that carry a learning signal
+(Appendix~\ref{app:sftmore}).
+% Nguồn: bảng "Baselines by response length - Qwen-3 0.6B, No thinking" trong proposal của nhóm
+% (GStar Proposal ... .pptx.pdf, trang 6; ± = độ lệch chuẩn qua 3 seed, xác nhận 25/11). Cần xác nhận cùng tập train Bridge
+% curated teachers và full FT hay LoRA.
+% Nguồn: slide 3 của mid-capstone.pptx. Ô "SFT then GRPO @1024" trên slide để trống (chưa chạy) nên không đưa vào.
+% Cần hỏi người chạy: full FT hay LoRA, tập train, mấy seed, và bảng phân loại rollout đo trên tập nào. Lưu ý: tỉ lệ đúng
+% 27.6% -> 8.9% trong khi MATH500 không đổi — khớp nếu bảng phải là rollout trên bài train (MATH mức 3–5, khó hơn MATH500).
+
+\subsection{Imitation as a policy gradient with an implicit reward}
+\label{sec:decomp}
+
+Let $\pi_\theta(y\mid x)$ be the student, $r(x,y)\in\{0,1\}$ the verifier, and $p(x)=\mathbb{E}_{y\sim\pi_\theta}[r(x,y)]$ the
+student's success rate on problem $x$. The RL (policy) gradient on $x$ is
+\begin{equation}
+g_{\mathrm{RL}}(x) = \mathbb{E}_{y\sim\pi_\theta}\big[(r(x,y)-p(x))\,\nabla_\theta\log\pi_\theta(y\mid x)\big].
+\label{eq:grl}
+\end{equation}
+Let the training solutions be drawn from a distribution $q(y\mid x)$. By importance sampling, the SFT gradient can be rewritten as a
+policy gradient under the student's own distribution:
+\begin{equation}
+g_{\mathrm{SFT}}(x) = \mathbb{E}_{y\sim q}\big[\nabla_\theta\log\pi_\theta(y\mid x)\big]
+= \mathbb{E}_{y\sim\pi_\theta}\big[\rho(x,y)\,\nabla_\theta\log\pi_\theta(y\mid x)\big],
+\qquad \rho(x,y) = \frac{q(y\mid x)}{\pi_\theta(y\mid x)} .
+\label{eq:gsft}
+\end{equation}
+SFT is therefore RL with the implicit reward $\rho$. To compare this implicit reward with the verifiable reward, we decompose $\rho$
+by its conditional mean given correctness, $\rho = \mathbb{E}_{\pi_\theta}[\rho\mid x,r] + \varepsilon$, so that
+$\mathbb{E}_{\pi_\theta}[\varepsilon\mid x,r]=0$. Since $r$ is binary, the conditional mean is affine in $r$, and its constant part
+contributes nothing to the gradient because $\mathbb{E}_{\pi_\theta}[\nabla_\theta\log\pi_\theta]=0$.
+Proposition~\ref{prop:decomp} states the resulting decomposition; the proof is in Appendix~\ref{app:proof}.
+
+\begin{proposition}[Decomposition of the SFT gradient]
+\label{prop:decomp}
+Assume $0<p(x)<1$ and that $q(\cdot\mid x)$ is absolutely continuous with respect to $\pi_\theta(\cdot\mid x)$. Let
+$q_+(x)=\mathbb{E}_{y\sim q}[r(x,y)]$ be the accuracy of the training solutions. Then
+\begin{equation}
+g_{\mathrm{SFT}}(x) = c(x)\,g_{\mathrm{RL}}(x) + g_\varepsilon(x),\qquad
+c(x) = \frac{q_+(x)}{p(x)} - \frac{1-q_+(x)}{1-p(x)},
+\label{eq:decomp}
+\end{equation}
+\begin{equation*}
+g_\varepsilon(x)=\mathbb{E}_{y\sim\pi_\theta}\big[\varepsilon(x,y)\,\nabla_\theta\log\pi_\theta(y\mid x)\big],
+\end{equation*}
+where $\varepsilon = \rho - \mathbb{E}_{\pi_\theta}[\rho\mid x,r]$ satisfies $\mathbb{E}_{\pi_\theta}[\varepsilon\mid x,r]=0$ and is
+therefore uncorrelated with $r$ under $\pi_\theta$.
+\end{proposition}
+
+For correct expert data, $q_+=1$ and $c=1/p>0$: the first term is the RL gradient, scaled up on problems that the student rarely
+solves. The second term is driven by $\varepsilon$, the variation of $\rho$ \emph{among solutions of equal correctness}. This term
+moves the student toward the solutions that $q$ prefers over $\pi_\theta$ for reasons unrelated to correctness. Because
+$\varepsilon$ is uncorrelated with $r$, $g_\varepsilon$ carries no information about the reward, and nothing constrains the inner
+product of $g_\varepsilon$ with $g_{\mathrm{RL}}$ to be positive. The magnitude of $g_\varepsilon$ grows with the spread of $\rho$
+within each correctness class (Appendix~\ref{app:proof}), and this spread is large when the training solutions are improbable under
+the student.
+% rho có thể cực lớn: đây là khung để đọc; phép đo ở §3.4 là gradient thật trên mẫu của q.
+
+Three cases illustrate the decomposition.
+\begin{itemize}
+  \item \textbf{The student's own correct solutions} (rejection sampling): $q=\pi_\theta(\cdot\mid x, r=1)$, so $\rho=r/p$ and
+  $\varepsilon\equiv0$. SFT is exactly RL, reweighted per problem.
+  \item \textbf{Solutions that the student writes with privileged information $z$} (for example a hint from the reference):
+  $q=\pi_\theta(\cdot\mid x,z)$, so $\log\rho$ is the pointwise mutual information between the solution and $z$. The writer is the
+  same, yet $\varepsilon\neq0$ whenever $z$ changes the solution in ways other than its correctness.
+  \item \textbf{Expert solutions:} $q$ is another model that conditions on information the student lacks, and $\varepsilon$ collects
+  every departure of $q$ from $\pi_\theta$ within the class of correct solutions.
+\end{itemize}
+The decomposition also states what a better use of expert data must do. On problems where $p(x)$ is close to zero, the student's own
+samples give almost no estimate of $g_{\mathrm{RL}}$, and the expert is the only source of correct solutions. The goal is to keep the
+reward-aligned term, which the expert can supply exactly where RL cannot, and to remove $g_\varepsilon$.
+
+\subsection{Measuring the residual}
+\label{sec:measure}
+
+For a training signal $s$, the \emph{transfer} of $s$ is the cosine between the gradient of $s$ on one half of a batch of problems
+and the GRPO reward gradient on the other half, measured at the initial model. A positive transfer means that a step along $s$ would
+also raise the reward on unseen problems. The GRPO gradient on the first half serves as the reference. Under the decomposition above,
+a signal with a small residual should transfer like GRPO, and a signal dominated by its residual can transfer at any sign.
+GRPO transfers between $+0.08$ and $+0.15$ across runs, while SFT on the expert solutions transfers at $-0.09$. Tables~\ref{tab:transfer}
+and~\ref{tab:phase1} in Appendix~\ref{app:sftmore} report the transfer of each signal and the accuracy after SFT on three training
+sets that correspond to the three cases of Section~\ref{sec:decomp}.
+
+% Mốc GRPO khác nhau theo lần đo (+0,08 ở lần đo theo loại token, +0,14 ở lần đo khung): nên ghi mốc từng dòng hoặc tách bảng.
+% Hàng "khung tính toán" lấy từ R05-A (6 batch). Có thể đo thẳng ||g_eps||/||g_SFT|| bằng cách ước lượng c(x) từ p(x).
+
+
+% Bảng này lấy từ phase 1 (experiments/phase1/, 1 seed) — nếu kịp nên thêm seed.
+
+The measurements match the three cases of Section~\ref{sec:decomp}.
+\begin{enumerate}
+  \item \textbf{The residual is spread over the whole text.} Every token class of the expert solutions, from prose to the numbers inside
+  formulas, transfers at or below zero,
+  and masking any class does not rescue SFT. Removing the prose and keeping only the computational steps on which the answer depends
+  does not help either: the skeleton transfers about as poorly as randomly chosen steps ($-0.065$ against $-0.049$).
+  \item \textbf{The residual is caused by the information, not by the writer.} Solutions that the student itself writes after a hint
+  are better data than expert solutions but worse than its own unaided solutions (17.7 against 12.7 and 19.6), as predicted for $q=\pi_\theta(\cdot\mid x,z)$. A
+  mediation test shows why: given three quarters of a correct informed solution, the uninformed student finishes correctly 40\% of
+  the time, against 69\% for three quarters of its own correct solutions. Text written with $z$ contains steps that are improbable
+  for the student without $z$, which is exactly where $\rho$ varies within the class of correct solutions.
+  \item \textbf{Removing the residual recovers the reward direction.} SFT on the student's own correct solutions, where
+  $\varepsilon\equiv0$, transfers positively ($+0.07$), and its gradient has a negative cosine ($-0.12$) with SFT on expert solutions.
+\end{enumerate}
+In the setting studied here, the residual term $g_\varepsilon$ therefore dominates the SFT gradient on expert solutions. Conversely,
+expert data closer to the student's distribution, such as long reasoning traces with small steps, should carry a smaller residual.
+
+% =====================================================================================================
+\section{Methods}
+\label{sec:methods}
+
+Section~\ref{sec:why} suggests that an expert solution should enter training with a weight derived from the reward, rather than with
+the implicit weight $\rho$ of imitation. We now describe two methods that follow this principle. Both methods keep GRPO on the
+student's own rollouts unchanged and add a single expert term to the same update. They differ, however, in where the weight of that
+term comes from: counterfactual pairs obtain the weight from the expert text itself, whereas Forced Prefix obtains the weight from
+the student's own rollouts.
+
+\subsection{Counterfactual pairs}
+\label{sec:cf}
+
+The first method builds, for each problem with expert solution $\ystar$, a counterfactual copy $\ytil$ that changes one or two
+derived values inside formulas and keeps every other token. The following pair illustrates the construction:
+\begin{quote}
+\small
+$\ystar$: There are 81 integers, average 10. Thus the sum is $\mathbf{81}\cdot 10 = 810$.\\
+$\ytil$: There are 81 integers, average 10. Thus the sum is $\mathbf{84}\cdot 10 = 810$.
+\end{quote}
+To compare the two texts, we define the margin $\Delta = \bar\ell_\theta(\ystar) - \bar\ell_\theta(\ytil)$, where $\bar\ell_\theta$
+is the per-token average log-likelihood under $\pi_\theta$, and its change $h = \Delta - \Delta_{\mathrm{init}}$ relative to the
+frozen base model. The pair loss is a bounded function of this change and is added to the GRPO objective with a weight $\lambda$:
+\begin{equation}
+\mathcal{L}_{\mathrm{pair}} = \frac{1}{\beta}\operatorname{softplus}(-\beta h),\qquad
+\mathcal{L} = \mathcal{L}_{\mathrm{GRPO}} + \lambda\,\mathcal{L}_{\mathrm{pair}},
+\label{eq:pair}
+\end{equation}
+where $\beta$ controls how quickly the pair term saturates. Because the gradient of the pair loss carries the factor
+$\sigma(-\beta h)$, the term weakens as the margin grows and switches itself off once the model prefers the correct value. This bound
+prevents the model from lowering the probability of $\ytil$ without limit.
+
+\paragraph{Reading in terms of Section~\ref{sec:decomp}.} The SFT gradient on $\ystar$ is a sum over tokens, and most of these tokens
+do not decide correctness but mark where the expert's way of writing departs from the student's; their sum acts as the sample
+counterpart of the residual $g_\varepsilon$. The pair gradient is $\sigma(-\beta h)\,[\nabla_\theta\log\pi_\theta(\ystar) -
+\nabla_\theta\log\pi_\theta(\ytil)]$ up to per-token normalisation. Tokens before the edit are identical in both texts, so their
+terms cancel exactly, and tokens after the edit differ only through their context, so their terms nearly cancel. What remains is
+concentrated on the edited values, which separate a correct solution from an incorrect one.
+
+\subsection{Forced Prefix}
+\label{sec:fp}
+
+Counterfactual pairs act only on the expert text, so the pairs do not change what the student sees during its own rollouts. The
+second method takes the opposite route: Forced Prefix shows the student part of the expert solution while the student is solving the
+problem, and lets the outcome of those rollouts decide how much to imitate.
+
+Concretely, for each problem the model draws $G$ free rollouts and $m$ additional rollouts that continue from a prefix $u$ of
+$\ystar$. The prefix consists of the first few steps of $\ystar$, is capped in length, and always stops before the final answer.
+Problems without a usable prefix are trained on free rollouts only. Each update then proceeds in four steps.
+\begin{enumerate}
+  \item \textbf{Stuck test.} First, the model is considered stuck on a problem if the first $k$ free rollouts are all incorrect.
+  \item \textbf{Selection.} Next, if the model is not stuck, the update uses the $G$ free rollouts. Otherwise, the update uses $G-m$
+  free rollouts together with the $m$ prefix rollouts, so that every problem contributes $G$ rollouts.
+  \item \textbf{SFT weight.} For a stuck problem, the weight is
+  $w = \max\big(0,\ \bar r_{\mathrm{prefix}} - \bar r_{k+1:k+m}\big)$, where $\bar r_{\mathrm{prefix}}$ is the accuracy of the $m$
+  prefix rollouts and $\bar r_{k+1:k+m}$ the accuracy of free rollouts $k+1,\dots,k+m$. These free rollouts are not used in the
+  stuck test, so these rollouts give an unbiased estimate of the free success rate; the first $k$ rollouts, in contrast, are all
+  incorrect by construction and would overstate the benefit of the prefix.
+  \item \textbf{Loss.} Finally, the loss is $\mathcal{L} = \mathcal{L}_{\mathrm{RL}}(\text{model-written tokens}) +
+  w\,\mathcal{L}_{\mathrm{SFT}}(u)$. Free rollouts and prefix rollouts form separate GRPO groups, so that a free rollout is not
+  penalised merely for lacking the hint.
+\end{enumerate}
+
+
+\paragraph{Reading in terms of Section~\ref{sec:decomp}.} Treat the prefix $u$ as an action taken from the expert, and let
+$V^\pi(s)$ denote the student's success rate from state $s$. The prefix rollouts estimate $V^\pi(x\oplus u)$ and the held-out free
+rollouts estimate $V^\pi(x)$, so $w = \big(\hat V^\pi(x\oplus u) - \hat V^\pi(x)\big)_+ = \hat A^\pi(x,u)_+$ is the student's own
+advantage for the expert action, clipped at zero, and the SFT term becomes advantage-weighted imitation \citep{peng2019awr}. Plain
+SFT would instead weight the same direction by $\rho(x,u)$, which is large precisely when the prefix is improbable for the student,
+regardless of whether the prefix helps. Both methods thus keep the expert text as the direction of the update and replace the
+implicit weight $\rho$ with a weight tied to correctness (Table~\ref{tab:compare} in Appendix~\ref{app:compare}); counterfactual
+pairs need no extra rollouts, whereas Forced Prefix spends extra rollouts to measure the weight on the student's own behaviour.
+
+% =====================================================================================================
+\section{Experiments}
+\label{sec:exp}
+
+\subsection{Setup and evaluation protocol}
+\label{sec:protocol}
+
+All methods are evaluated on the same five benchmarks, namely AIME24, AMC23, MATH500 \citep{lightman2024verify}, Minerva Math
+\citep{lewkowycz2022minerva} and OlympiadBench \citep{he2024olympiadbench}, with 4 samples per problem, temperature 0.6 and
+Math-Verify \citep{mathverify}, and we report the mean accuracy over the five sets. The two methods were developed in two pipelines
+that differ in their token budgets. Protocol A, used for counterfactual pairs, trains with a budget of 2,048 tokens, evaluates at 512
+and 2,048 tokens, and reports the standard deviation over 3 training seeds. Protocol B, used for Forced Prefix, trains and evaluates
+at 1,024 tokens and reports the standard deviation over 3 evaluation runs. Because the same base model scores differently at each
+budget, we compare each method only with the baselines of its own protocol, and each protocol contains its own GRPO baseline as the
+common reference point. Appendix~\ref{app:setup} lists both protocols and the hyperparameters of the two methods.
+
+\subsection{Main results}
+\label{sec:main}
+
+Table~\ref{tab:main} collects all methods. The columns give the evaluation budget, so each protocol fills only its own columns, and
+comparisons are made within a protocol (Section~\ref{sec:protocol}).
+
+\begin{table}[t]
+\centering
+\caption{Mean accuracy (\%) over the five benchmarks. Protocol A: $\pm$ is the standard deviation over 3 training seeds. Protocol B:
+$\pm$ is the standard deviation over 3 evaluation runs. Best result within each protocol and budget in bold. $^\dagger$Two-stage
+baseline trained with the configuration of Appendix~\ref{app:twostage} (one training seed; $\pm$ over the 4 samples per problem).}
+\label{tab:main}
+\small
+\begin{tabular}{@{}cllccc@{}}
+\toprule
+Protocol & Method & One phase & @512 & @1,024 & @2,048 \\
+\midrule
+A & Base & --- & 16.8 & --- & 26.4 \\
+A & SFT on expert solutions & --- & 12.7 & --- & --- \\
+A & SFT (stage 1 of the two-stage run)$^\dagger$ & --- & 13.0 $\pm$ 0.6 & --- & 13.0 $\pm$ 0.8 \\
+A & SFT $\to$ GRPO$^\dagger$ & $\times$ (two stages) & 13.6 $\pm$ 0.6 & --- & 13.8 $\pm$ 0.5 \\
+A & GRPO & \checkmark & 17.9 $\pm$ 1.0 & --- & \textbf{32.3 $\pm$ 0.3} \\
+A & GRPO + length penalty (1 seed) & \checkmark & \textbf{21.4} & --- & 31.7 \\
+A & Placebo pairs & \checkmark & 19.7 $\pm$ 0.8 & --- & 30.5 $\pm$ 0.6 \\
+A & \textbf{Counterfactual pairs} & \checkmark & 20.4 $\pm$ 1.7 & --- & 31.6 $\pm$ 0.6 \\
+\midrule
+B & Base & --- & --- & 25.7 $\pm$ 1.3 & --- \\
+B & SFT only & --- & --- & 13.9 $\pm$ 1.2 & --- \\
+B & SFT $\to$ GRPO & $\times$ (two stages) & --- & 30.1 $\pm$ 1.3 & --- \\
+B & GRPO only & \checkmark & --- & \textbf{34.1 $\pm$ 0.9} & --- \\
+B & \textbf{Forced Prefix} & \checkmark & --- & 33.4 $\pm$ 1.1 & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Across both protocols, the same ordering holds: SFT on the expert solutions falls below the base model, and the two-stage pipeline
+falls below GRPO. In Protocol A, the GRPO stage raises the SFT model only from 13.0 to 13.6 at 512 tokens, and the two-stage model
+keeps the short format of the expert (1.6\% of solutions truncated at 512 tokens, against 67\% for GRPO), so a larger budget does
+not help it; this baseline uses a different configuration (Appendix~\ref{app:twostage}). At the largest budget of each protocol,
+both proposed methods stay within noise of GRPO while using the expert data in a single phase. At 512 tokens, counterfactual pairs
+exceed GRPO, a gain that Section~\ref{sec:exp-cf} examines against a length penalty.
+
+\subsection{Counterfactual pairs (Protocol A)}
+\label{sec:exp-cf}
+
+\paragraph{First-order check.} Before training, the pair gradient transfers to the reward gradient at least as well as GRPO
+itself, whereas shuffling the lines of $\ystar$ removes the transfer (Appendix~\ref{app:cfmore}).
+
+\paragraph{Length and accuracy.} Appendix~\ref{app:cfmore} reports the training dynamics (Figure~\ref{fig:cflength}), truncation and
+per-benchmark accuracy. Counterfactual pairs shorten solutions during training without any length term, which lowers
+truncation and raises accuracy at the 512-token budget. At 2,048 tokens, where truncation is rare, the method stays within noise of
+GRPO, while the placebo pair loses accuracy on all five benchmarks. Both pairs share every other property of the expert text, so the
+difference between them is the edit itself: changing a value that matters preserves correctness, and changing words that do not
+matter costs accuracy.
+
+
+
+
+
+
+
+\paragraph{Ablations.} Both the bound and the minimal edit are necessary, as Section~\ref{sec:decomp} predicts: without the bound,
+without $\ytil$, or with the model's own wrong solution as the negative, training collapses within the first epoch
+(Table~\ref{tab:ablation} in Appendix~\ref{app:cfmore}). Without $\ytil$, the pair term reduces to a bounded SFT term on
+$\ystar$, which keeps the residual $g_\varepsilon$. With the student's own wrong solution as the negative, the two texts share almost
+no tokens, so none of the expert-specific terms of $\ystar$ cancel and the contrast again imitates the expert. Only a minimal edit
+makes the residual terms of the two texts cancel.
+
+
+
+\paragraph{Length control.} A GRPO run with a length penalty on long correct solutions (one seed) reaches 21.4 at 512 tokens and 31.7
+at 2,048 tokens. The 512-token gain of counterfactual pairs is therefore consistent with a length effect. The pair loss obtains this
+behaviour from the expert solutions without a hand-set target length, and, unlike the placebo, the pair loss does not trade
+correctness for brevity at 2,048 tokens.
+% Chỗ yếu nhất của nhánh này, nói thẳng ở đây. Phạt độ dài mới 1 seed; nên chạy thêm 2 seed.
+
+\subsection{Forced Prefix (Protocol B)}
+\label{sec:exp-fp}
+
+Table~\ref{tab:fpbench} in Appendix~\ref{app:fpmore} breaks the accuracy of Protocol B down by benchmark. Forced Prefix uses the expert solutions in the same phase
+as RL and avoids the loss that SFT on these expert solutions causes in this setting. Forced Prefix also outperforms SFT followed by
+GRPO and lies within noise of GRPO alone.
+
+
+
+\paragraph{The SFT signal anneals itself.} The SFT term is active in 37\% of updates during the first 100 steps and in 8\% between
+steps 800 and 1,200, without a schedule. As the model solves more problems on its own, fewer problems
+pass the stuck test, and the prefixes add less over free rollouts. Late in training, Forced Prefix behaves almost like GRPO, which is
+consistent with the two methods reaching the same accuracy.
+
+
+% =====================================================================================================
+\section{Analysis: Problems the Model Never Solves}
+\label{sec:analysis}
+
+Both methods leave one set of problems untouched: problems on which every rollout fails. For such a problem, GRPO has no signal,
+the counterfactual pair teaches only a value preference on the expert text, and Forced Prefix assigns $w=0$ whenever the prefix
+rollouts also fail. We therefore ask what form of expert information can change the outcome on these problems.
+
+\paragraph{Opening prefixes help little.} During Forced Prefix training, the prefix raises the success rate on stuck problems only
+from 6.3\% to 8.4\%, and a separate measurement on problems that the initial model never solves gives the same picture
+(Appendix~\ref{app:fpmore}).
+
+\paragraph{An intermediate result inside a failed attempt helps much more.} A coupled experiment takes a failed attempt, inserts the
+next intermediate result of $\ystar$ that the attempt has not yet reached, and lets the model continue \emph{with the same random
+seed}, using Gumbel-max coupling of the sampling noise \citep{oberst2019gumbel}. An empty insertion reproduces the original attempt
+exactly, so any change in the outcome is caused by the inserted content. Table~\ref{tab:insert} shows that the insertion flips
+22--31\% of failed attempts to correct solutions, against 1--4\% for a placebo.
+
+\begin{table}[t]
+\centering
+\caption{Share of failed attempts flipped from incorrect to correct by an insertion under coupled sampling (14 hard problems, 75
+failed attempts).}
+\label{tab:insert}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Insertion point in the failed attempt & 0\% & 25\% & 50\% & 75\% \\
+\midrule
+Next intermediate result of $\ystar$ & 31\% & 30\% & 22\% & 27\% \\
+Placebo (a step from another problem) & 1\% & 1\% & 4\% & 3\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+% CẢNH BÁO: phần lớn sự kiện "đủ một mình" là kết quả trung gian CUỐI CÙNG trước đáp án (79%); đã ghi ở §7. Mẫu nhỏ (14 câu).
+
+\paragraph{Implications.} The expert information transfers best when the information enters the model's own text as a fact the
+model can build on, not at the opening and not on the expert's own text. A counterfactual GRPO group, in which a failed attempt and
+its coupled twin with one inserted expert result are compared by GRPO, would give an on-policy signal on exactly the problems where
+both methods currently give none.
+
+% =====================================================================================================
+\section{Limitations}
+\label{sec:limits}
+
+\begin{itemize}[itemsep=1pt]
+  \item The 512-token gain of counterfactual pairs coincides with a simple length penalty, and at the largest budget neither method
+  exceeds GRPO. Forced Prefix gives no signal on problems where the prefix rollouts also fail.
+  \item The failure of SFT is specific to the expert data used here (short solutions from a stronger model); measuring the residual
+  for long reasoning traces, where the two-stage recipe is reported to work, is left to future work.
+  \item The methods are evaluated on one base model and one training set, and the two methods come from pipelines with different
+  token budgets, so the two methods are not compared directly with each other.
+  \item The gradient measurements are first-order and do not predict the training trajectory: the unbounded pair loss passed the
+  first-order check and later collapsed. The analysis of never-solved problems uses small samples, and the strongest effects involve
+  intermediate results close to the final answer.
+\end{itemize}
+
+% =====================================================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+SFT is RL with an implicit reward, the likelihood ratio between expert and student, and this implicit reward splits into a part
+aligned with correctness and a residual. In the setting studied here, the residual dominates, and expert solutions hurt when the
+model imitates them. Counterfactual pairs cancel the residual inside a minimal pair, and Forced Prefix replaces the implicit reward
+by the student's own advantage for an expert prefix; both methods combine expert data and RL in a single phase and avoid the loss of
+two-stage training. The analysis of never-solved problems indicates that the largest remaining gain lies in inserting expert results
+into the model's own failed attempts.
+
+\bibliography{references}
+\bibliographystyle{iclr2027_conference}
+
+% =====================================================================================================
+\appendix
+
+% Dòng "A | SFT -> GRPO": chấm 18/12 trên VM L4 (asia-southeast1-a, đã xoá) bằng eval_bridge, n = 4, nhiệt độ 0,6.
+% Kết quả + script: experiments/molab_baselines_eval/. Checkpoint: HF PhuQuy23TNT1/capstone-curated-{sft,sft_rl}-seed1.
+% SFT molab (13,0 @512) khớp SFT phase 1 (12,7 @512) -> cách chấm nhất quán. Nếu kịp: chạy lại SFT -> GRPO đúng cấu hình
+% Protocol A (LoRA r32, train @2048) để bỏ dấu † và chú thích khác cấu hình.
+
+\section{Proof of Proposition~\ref{prop:decomp}}
+\label{app:proof}
+
+Fix $x$ and drop it from the notation; write $\pi=\pi_\theta$ and $s(y)=\nabla_\theta\log\pi_\theta(y)$. The importance-sampling step
+in \eqref{eq:gsft} holds because $\pi(y)>0$ wherever $q(y)>0$. Since $r$ is binary, the conditional mean of $\rho$ given $r$ takes
+two values:
+\begin{gather*}
+\mathbb{E}_\pi[\rho\mid r=1] = \frac{1}{p}\sum_{y:\,r(y)=1}\pi(y)\,\frac{q(y)}{\pi(y)} = \frac{q_+}{p},\\
+\mathbb{E}_\pi[\rho\mid r=0] = \frac{1}{1-p}\sum_{y:\,r(y)=0}\pi(y)\,\frac{q(y)}{\pi(y)} = \frac{1-q_+}{1-p}.
+\end{gather*}
+Hence $\mathbb{E}_\pi[\rho\mid r] = a + c\,r$ with $a=(1-q_+)/(1-p)$ and $c=q_+/p-a$, which is the $c$ of \eqref{eq:decomp}.
+Substituting $\rho = a + c\,r + \varepsilon$ into \eqref{eq:gsft} gives
+\begin{equation*}
+g_{\mathrm{SFT}} = a\,\mathbb{E}_\pi[s] + c\,\mathbb{E}_\pi[r\,s] + \mathbb{E}_\pi[\varepsilon\,s]
+= c\,\mathbb{E}_\pi[(r-p)\,s] + g_\varepsilon = c\,g_{\mathrm{RL}} + g_\varepsilon,
+\end{equation*}
+where both steps use $\mathbb{E}_\pi[s]=0$. By construction, $\mathbb{E}_\pi[\varepsilon\mid r]=0$, so
+$\mathbb{E}_\pi[\varepsilon\,r]=\mathbb{E}_\pi\big[r\,\mathbb{E}_\pi[\varepsilon\mid r]\big]=0$ and $\varepsilon$ is uncorrelated with $r$.
+
+For the student's own correct solutions, $q(y)=\pi(y)\,r(y)/p$, so $\rho=r/p$, $q_+=1$ and $\mathbb{E}_\pi[\rho\mid r]=r/p=\rho$;
+hence $\varepsilon\equiv0$ and $g_{\mathrm{SFT}}=g_{\mathrm{RL}}/p$.
+
+Finally, the Cauchy--Schwarz inequality bounds the size of the residual term by the spread of $\rho$ within each correctness class:
+\begin{equation*}
+\|g_\varepsilon\| \le \sqrt{\mathbb{E}_\pi[\varepsilon^2]}\,\sqrt{\mathbb{E}_\pi\|s\|^2},\qquad
+\mathbb{E}_\pi[\varepsilon^2] = \mathbb{E}_\pi\big[\Var_\pi(\rho\mid r)\big].
+\end{equation*}
+
+\section{Baselines on Qwen3-0.6B}
+\label{app:baselines}
+
+Table~\ref{tab:qwen3full} gives the full baseline study on Qwen3-0.6B in non-thinking mode. The untrained model loses 9 points of
+mean accuracy when the budget shrinks from 4,096 to 512 tokens, so all trained variants are compared at the same 512-token budget.
+
+\begin{table}[h]
+\centering
+\caption{Accuracy (\%) of Qwen3-0.6B (non-thinking mode) per benchmark; $\pm$ over 3 seeds.}
+\label{tab:qwen3full}
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Method & Budget & AIME24 & AMC23 & MATH500 & Minerva & OlympiadBench & Mean \\
+\midrule
+No training & 4,096 & 2.2 $\pm$ 1.9 & 27.5 $\pm$ 8.7 & 52.7 $\pm$ 1.7 & 14.2 $\pm$ 2.6 & 20.5 $\pm$ 0.5 & 23.4 $\pm$ 1.3 \\
+No training & 2,048 & 4.4 $\pm$ 3.9 & 25.0 $\pm$ 4.3 & 50.8 $\pm$ 0.9 & 14.1 $\pm$ 0.8 & 20.4 $\pm$ 0.7 & 22.9 $\pm$ 0.6 \\
+No training & 1,024 & 1.1 $\pm$ 1.9 & 25.0 $\pm$ 2.5 & 50.2 $\pm$ 0.5 & 14.0 $\pm$ 1.0 & 18.5 $\pm$ 1.2 & 21.8 $\pm$ 1.0 \\
+No training & 512 & 0.0 $\pm$ 0.0 & 10.0 $\pm$ 2.5 & 40.5 $\pm$ 0.6 & 12.4 $\pm$ 0.2 & 9.0 $\pm$ 0.8 & 14.4 $\pm$ 0.5 \\
+\midrule
+SFT only & 512 & 1.1 $\pm$ 1.9 & 5.8 $\pm$ 2.9 & 23.0 $\pm$ 0.2 & 6.0 $\pm$ 1.1 & 4.6 $\pm$ 0.4 & 8.1 $\pm$ 1.0 \\
+GRPO only & 512 & 2.2 $\pm$ 1.9 & 23.3 $\pm$ 3.8 & 51.7 $\pm$ 0.6 & 14.6 $\pm$ 0.9 & 17.8 $\pm$ 0.6 & 21.9 $\pm$ 0.8 \\
+SFT $\to$ GRPO & 512 & 0.0 $\pm$ 0.0 & 13.3 $\pm$ 5.8 & 45.5 $\pm$ 0.4 & 12.7 $\pm$ 1.8 & 14.7 $\pm$ 1.1 & 17.2 $\pm$ 1.1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Experimental setup}
+\label{app:setup}
+
+\begin{table}[h]
+\centering
+\caption{Setting shared by all experiments.}
+\label{tab:setup}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Item & Value \\
+\midrule
+Model & Qwen2.5-3B (base), LoRA $r=32$, $\alpha=64$, all linear layers \\
+Training data & Curated MATH levels 3--5, one expert solution per problem \\
+ & (8,519 problems; Forced Prefix uses 8,445 after filtering) \\
+Reward & Binary, from a rule-based answer verifier \\
+RL & GRPO, learning rate $10^{-5}$, 8 rollouts per problem \\
+Benchmarks & AIME24, AMC23, MATH500, Minerva Math, OlympiadBench \\
+ & (mean over the five sets) \\
+Decoding at evaluation & Temperature 0.6, answers checked with Math-Verify \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:setup} lists the setting shared by all experiments, Table~\ref{tab:protocol} summarises the two
+evaluation protocols, and Table~\ref{tab:hparams} lists the hyperparameters of the two
+methods. For Forced Prefix, the prefix rule yields a usable prefix for 97\% of the problems, with a typical length of 55 tokens,
+about half of an expert solution.
+
+\begin{table}[h]
+\centering
+\caption{Evaluation protocols of the two pipelines.}
+\label{tab:protocol}
+\small
+\begin{tabular}{@{}p{0.3\linewidth}p{0.31\linewidth}p{0.31\linewidth}@{}}
+\toprule
+ & Protocol A (counterfactual pairs) & Protocol B (Forced Prefix) \\
+\midrule
+Token budget during training & 2,048 & 1,024 \\
+Token budget at evaluation & 512 and 2,048 & 1,024 \\
+Samples per problem at evaluation & 4 & 4 \\
+Reported $\pm$ & standard deviation over 3 training seeds & standard deviation over 3 evaluation runs \\
+Baselines run in the same protocol & base, SFT, GRPO, placebo pairs, GRPO with length penalty & base, SFT, SFT $\to$ GRPO, GRPO \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Hyperparameters of the two methods.}
+\label{tab:hparams}
+\small
+\begin{tabular}{@{}lp{0.62\linewidth}@{}}
+\toprule
+ & Value \\
+\midrule
+Counterfactual pairs & one pair per problem; one or two derived values changed; $\lambda=0.2$, $\beta=10$ \\
+Forced Prefix: rollouts & $G=8$ free rollouts and $m=2$ prefix rollouts per problem; stuck test on the first $k=4$ free rollouts \\
+Forced Prefix: prefix & first two steps of $\ystar$, at most 96 tokens, stopping before the final answer \\
+Forced Prefix: batch & 8 problems $\times$ 8 rollouts $=$ 64 rollouts per update \\
+Forced Prefix: reward & binary correctness reward, with an extra penalty for overlong rollouts \\
+Both & Qwen2.5-3B, LoRA $r=32$, $\alpha=64$, learning rate $10^{-5}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Supplementary results on supervised fine-tuning}
+\label{app:sftmore}
+
+Table~\ref{tab:sftdrop} reports SFT on the expert solutions for Qwen2.5-3B in both pipelines. Table~\ref{tab:qwen35} reports SFT on
+Qwen3.5-2B: after SFT, the model adopts the short format of the expert, almost no rollout exceeds the budget, and most rollouts end
+with a wrong answer. Table~\ref{tab:phase1} reports the accuracy after SFT on three training sets that correspond to the three cases
+of Section~\ref{sec:decomp}. Table~\ref{tab:transfer} reports the transfer of each training signal defined in
+Section~\ref{sec:measure}.
+
+\begin{table}[h]
+\centering
+\caption{Transfer of each training signal to the GRPO reward gradient on held-out problems, at the initial model.}
+\label{tab:transfer}
+\small
+\begin{tabular}{@{}llc@{}}
+\toprule
+Signal (gradient on half A) & Part of the training text kept & Transfer (half B) \\
+\midrule
+Reference: GRPO on half A & --- & $+0.08$ to $+0.15$ across runs \\
+SFT on own correct solutions ($\varepsilon\equiv0$) & all & $+0.07$ \\
+\midrule
+\multirow{5}{*}{SFT on expert solutions} & all & $-0.09$ (6 batches; 4 negative) \\
+ & prose tokens only & $-0.13$ \\
+ & notation tokens without digits & $-0.12$ \\
+ & numbers inside formulas & $-0.06$ \\
+ & final boxed answer & $\approx 0$ \\
+\midrule
+SFT on the computational skeleton & steps the answer depends on, & $-0.065$ \\
+\quad of expert solutions & prose removed & (random steps: $-0.049$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{SFT on the expert solutions lowers mean accuracy (\%) of Qwen2.5-3B in both pipelines. ``Budget'' is the token budget at
+evaluation.}
+\label{tab:sftdrop}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Method & Mean accuracy & Budget & Pipeline \\
+\midrule
+Base model & 16.8 & 512 & A (counterfactual pairs) \\
+SFT on expert solutions & 12.7 & 512 & A (counterfactual pairs) \\
+\midrule
+Base model & 25.7 & 1,024 & B (Forced Prefix) \\
+SFT on expert solutions & 13.9 & 1,024 & B (Forced Prefix) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{SFT on Qwen3.5-2B. Left: MATH500 accuracy (\%) by token budget. Right: breakdown of rollouts at 1,024 tokens before and
+after SFT, measured on 192 rollouts for training problems.}
+\label{tab:qwen35}
+\small
+\begin{minipage}[t]{0.4\linewidth}
+\centering
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Method & Budget & MATH500 \\
+\midrule
+Base & 512 & 21.0 \\
+Base & 1,024 & 52.0 \\
+Base & 2,048 & 64.6 \\
+Base & 4,096 & 69.6 \\
+\midrule
+SFT only & 1,024 & 52.2 \\
+SFT only & 2,048 & 65.2 \\
+GRPO only & 1,024 & 52.6 \\
+GRPO only & 2,048 & 65.4 \\
+\bottomrule
+\end{tabular}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.56\linewidth}
+\centering
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Rollouts at 1,024 tokens & Base & SFT \\
+\midrule
+Correct & 27.6\% & 8.9\% \\
+Over length & 68.8\% & 0.5\% \\
+Wrong answer & 3.6\% & 83.9\% \\
+Mean / median length & 915 / 1,024 & 196 / 167 \\
+Problems with all rollouts wrong & 58\% & 71\% \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Mean accuracy (\%) at 512 tokens after SFT on three training sets (base model: 16.8). One training seed.}
+\label{tab:phase1}
+\small
+\begin{tabular}{@{}llc@{}}
+\toprule
+Training data for SFT & Distribution $q$ & Mean accuracy \\
+\midrule
+Expert solutions & another model, with the full solution & 12.7 \\
+Solutions written by the student after a hint from $\ystar$ & $\pi_\theta(\cdot\mid x,z)$, with a hint $z$ & 17.7 \\
+Correct solutions found by the student alone & $\pi_\theta(\cdot\mid x,r=1)$ & \textbf{19.6} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Where the expert information acts along a solution}
+\label{sec:where}
+
+Two further measurements locate the useful part of an expert solution. Both use the initial model without training, on problems with
+at most 2 of 8 correct samples.
+\begin{itemize}
+  \item \textbf{Mediation curve.} Solutions written with the expert solution in context were cut at increasing lengths and completed
+  by the model without the expert solution. The share of the total effect that the cut solution carries rises steadily with its
+  length (2\% at 16 tokens, 18\% at half the solution, 31\% at three quarters). No single opening step carries the effect.
+  \item \textbf{Openings versus hints.} The opening of an informed solution, inserted as the start of the answer, carries about
+  4.5\% of the effect. The first sentence of the expert solution helps as a hint in the prompt but hurts when forced as the start of
+  the answer: placed inside the answer, the expert text pulls the continuation toward the expert's short, large-step solutions.
+\end{itemize}
+
+\section{Comparison of the two methods}
+\label{app:compare}
+
+Table~\ref{tab:fpparts} lists which loss applies to each part of a Forced Prefix rollout, and Table~\ref{tab:compare} contrasts plain
+SFT with the two methods.
+
+\begin{table}[h]
+\centering
+\caption{Loss applied to each part of a rollout in Forced Prefix.}
+\label{tab:fpparts}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Part of a rollout & Written by & Loss \\
+\midrule
+Free rollout & model & RL \\
+Prefix $u$ & expert solution & SFT with weight $w$ \\
+Continuation after the prefix & model & RL \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Plain SFT and the two proposed methods, read through the decomposition of Section~\ref{sec:decomp}.}
+\label{tab:compare}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}p{0.2\linewidth}p{0.18\linewidth}p{0.29\linewidth}p{0.27\linewidth}@{}}
+\toprule
+ & SFT on $\ystar$ & Counterfactual pairs & Forced Prefix \\
+\midrule
+Direction of update & $\nabla\log\pi_\theta(\ystar)$ & $\nabla\log\pi_\theta(\ystar)-\nabla\log\pi_\theta(\ytil)$ &
+$\nabla\log\pi_\theta(u)$, $u$ a prefix of $\ystar$ \\
+Weight on that direction & implicit, $\rho=q/\pi_\theta$ & $\sigma(-\beta h)$, bounded preference for the correct value &
+student advantage $\hat A^\pi(x,u)_+$ \\
+Residual term & kept & shared-token terms cancel within the pair & imitation gated by the reward, not by $\rho$ \\
+How the weight is obtained & fixed by the data & from a known correct/incorrect pair & measured with the reward, per problem and
+step \\
+When the expert signal fades & never & when the margin saturates & when the prefix stops raising success \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Supplementary results for counterfactual pairs}
+\label{app:cfmore}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{figures/cf_dynamics.pdf}
+\caption{Training dynamics in Protocol A (3-seed means; the length-penalty run has one seed). (a) Mean rollout length, smoothed
+over 5 rollout steps. Both pair losses shorten rollouts early in training, while GRPO stays long. (b) The pair margin $h$ grows
+steadily, and the pair weight $\sigma(-\beta h)$ of counterfactual pairs falls from $0.5$ to about $0.03$, so the bound switches the
+pair term off once the policy prefers $\ystar$ over $\ytil$.}
+\label{fig:cflength}
+\end{figure}
+
+\paragraph{First-order check before training.} Before any training run, the gradient of the pair term was compared with the GRPO
+gradient at the initial model, using the transfer measure of Section~\ref{sec:measure} on two batches of 256 problems. The pair
+gradient transfers positively in both batches ($+0.10$ and $+0.11$), above the GRPO reference on the same batches ($+0.07$ and
+$+0.09$), and is close to orthogonal to SFT on $\ystar$ (cosine $-0.05$). Two controls behave as expected: changing signs instead of
+values transfers more weakly ($+0.08$ and $+0.02$), and shuffling the lines of $\ystar$, which breaks the solution without editing
+any value, does not transfer ($0.00$ and $-0.08$). The edit of a value therefore carries the reward-aligned signal that the pair is
+designed to isolate.
+
+\begin{table}[h]
+\centering
+\caption{Truncation at 512 tokens and mean response length during training (3-seed means unless noted).}
+\label{tab:trunc}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Method & Truncated @512 & Mean length (tokens) \\
+\midrule
+Base & 60\% & --- \\
+SFT on $\ystar$ & 2\% & --- \\
+GRPO & 67\% & 749 \\
+GRPO + length penalty (1 seed) & 54\% & 619 \\
+Placebo pairs & 59\% & --- \\
+Counterfactual pairs & 58\% & 666 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Accuracy (\%) per benchmark in Protocol A, 3-seed means. Each cell gives GRPO / counterfactual pairs / placebo pairs.}
+\label{tab:cfbench}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Budget & AIME24 & AMC23 & MATH500 & Minerva & OlympiadBench \\
+\midrule
+@512 & 1.9 / 1.7 / 1.4 & 15.6 / 16.0 / 14.6 & 44.9 / 49.0 / 50.0 & 14.8 / 20.2 / 17.9 & 12.3 / 15.2 / 14.7 \\
+@2,048 & 7.5 / 7.2 / 6.7 & 36.0 / 34.2 / 33.3 & 64.1 / 63.9 / 61.9 & 26.5 / 25.5 / 25.1 & 27.4 / 27.2 / 25.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Ablations of the pair loss (one seed; an epoch has 66 rollout steps).}
+\label{tab:ablation}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Variant & Outcome \\
+\midrule
+Bounded pair loss (default) & stable for the full epoch \\
+Unbounded pair loss ($-$NLL of $\ytil$ without a bound) & collapsed at rollout 30; the margin grew without limit \\
+Positive term only (no $\ytil$, bounded pull toward $\ystar$) & collapsed at rollout 9 \\
+Model's own wrong solution as the negative & collapsed at rollout 6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Supplementary results for Forced Prefix}
+\label{app:fpmore}
+
+Table~\ref{tab:fpbench} reports the accuracy of Protocol B per benchmark, and Table~\ref{tab:allfail} reports the success rate of
+continuations on problems that the initial model never solves.
+
+\begin{table}[h]
+\centering
+\caption{Accuracy (\%) per benchmark in Protocol B at 1,024 tokens; $\pm$ over 3 evaluation runs.}
+\label{tab:fpbench}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Method & AIME24 & AMC23 & MATH500 & Minerva & OlympiadBench & Mean \\
+\midrule
+Base & 6.7 $\pm$ 3.3 & 25.0 $\pm$ 2.5 & 53.7 $\pm$ 0.9 & 21.0 $\pm$ 0.9 & 22.2 $\pm$ 0.6 & 25.7 $\pm$ 1.3 \\
+SFT only & 0.0 $\pm$ 0.0 & 15.0 $\pm$ 4.3 & 35.9 $\pm$ 1.8 & 11.0 $\pm$ 1.0 & 7.6 $\pm$ 0.9 & 13.9 $\pm$ 1.2 \\
+SFT $\to$ GRPO & 3.3 $\pm$ 3.3 & 39.2 $\pm$ 5.2 & 60.4 $\pm$ 0.9 & 25.2 $\pm$ 1.5 & 22.2 $\pm$ 1.6 & 30.1 $\pm$ 1.3 \\
+GRPO only & 8.9 $\pm$ 6.9 & 39.2 $\pm$ 2.9 & 65.1 $\pm$ 0.8 & 28.7 $\pm$ 3.3 & 28.5 $\pm$ 1.5 & 34.1 $\pm$ 0.9 \\
+Forced Prefix & 7.8 $\pm$ 1.9 & 39.2 $\pm$ 3.8 & 63.9 $\pm$ 0.1 & 29.5 $\pm$ 1.4 & 26.8 $\pm$ 1.2 & 33.4 $\pm$ 1.1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Success rate of continuations on problems that the initial model fails in all 8 samples.}
+\label{tab:allfail}
+\small
+\begin{tabular}{@{}lc@{}}
+\toprule
+Continuation & Success rate \\
+\midrule
+Resample from scratch & 4.8\% \\
+Current prefix (about 58 tokens) & 8.2\% \\
+Prefix rewritten by the base model, longer (about 192 tokens) & 22.6\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Configuration of the two-stage baseline in Protocol A}
+\label{app:twostage}
+
+The two-stage baseline of Protocol A comes from an earlier baseline study on the same model, training set, prompt and reward, run
+with Unsloth and TRL. Its configuration differs from the other Protocol A runs in three respects (Table~\ref{tab:twostage}): a larger
+LoRA rank, a training budget of 4,096 tokens, and one epoch of GRPO with 128 problems per rollout step. The SFT stage alone scores 13.0
+at 512 tokens in our evaluation, close to the 12.7 of the SFT run in Table~\ref{tab:phase1}, so the two SFT runs reach a similar
+model. Both stages use one training seed.
+
+\begin{table}[h]
+\centering
+\caption{Configuration of the two-stage baseline compared with the GRPO baseline of Protocol A.}
+\label{tab:twostage}
+\small
+\begin{tabular}{@{}p{0.2\linewidth}p{0.42\linewidth}p{0.3\linewidth}@{}}
+\toprule
+ & Two-stage baseline & GRPO baseline (Protocol A) \\
+\midrule
+LoRA & $r=64$, $\alpha=64$ & $r=32$, $\alpha=64$ \\
+SFT stage & 3 epochs, learning rate $5\times10^{-4}$, cosine schedule, 64 sequences per step & --- \\
+GRPO stage & initialised from the merged SFT model & initialised from the base model \\
+GRPO learning rate & $10^{-5}$, constant & $10^{-5}$ \\
+Rollouts & 8 per problem, 128 problems per rollout step & 8 per problem \\
+Training budget & 4,096 tokens & 2,048 tokens \\
+GRPO length & 1 epoch & 1 epoch \\
+Training seeds & 1 & 3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Negative results of teacher-based signals}
+\label{app:teacher}
+
+Before settling on the two methods, we tested whether a teacher model could carry the information of $\ystar$ to the student. All
+tests below use the transfer measure of Section~\ref{sec:measure} on batches of 256 problems at the initial model, and the teacher is
+the base model itself, conditioned on $\ystar$ in one of several ways. Table~\ref{tab:teacher} summarises the results.
+
+\begin{table}[h]
+\centering
+\caption{Teacher signals built from the base model and $\ystar$. ``Tokens moved'' is the share of student tokens whose log-probability
+under the teacher differs from that under the student by more than one nat. Transfer is measured as in Table~\ref{tab:transfer}; the
+GRPO reference lies between $+0.03$ and $+0.15$ depending on the batch.}
+\label{tab:teacher}
+\small
+\begin{tabular}{@{}p{0.5\linewidth}cc@{}}
+\toprule
+Teacher & Tokens moved & Transfer \\
+\midrule
+$\ystar$ in the prompt, full instruction & 1.2--1.4\% & $+0.15$ \\
+$\ystar$ in the prompt, concise instruction & 1.4\% & about $0$ \\
+Final answer only in the prompt & 0.3\% & about $0$ \\
+$\ystar$ as an earlier turn of a multi-turn chat & 1.1\% & mixed sign \\
+$\ystar$ in the system turn & 0.9\% & negative \\
+$\ystar$ at the start of the teacher's own answer & 1.9\% & $\le 0$ \\
+Reference solution of a different problem in the prompt (placebo) & --- & $+0.05$ (true $\ystar$: $+0.06$) \\
+$\ystar$ in the weights (one SFT step on $\ystar$, step sizes 0.3, 1, 3) & 0.7\%, 21\%, 89\% & $-0.16$ to $-0.22$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three observations follow. First, the base model barely reacts to $\ystar$ in its context: whatever the format, about one token in a
+hundred moves by more than one nat, and the formats that move the teacher most transfer worst. Second, a teacher given the reference
+solution of a different problem produces almost the same signal as the true teacher, so most of the in-context signal comes from the
+prompt format rather than from the content of $\ystar$. Third, a teacher that absorbs $\ystar$ into its weights instead of its
+context transfers negatively at every step size, in line with the negative transfer of SFT on $\ystar$ itself.
+
+\paragraph{Token-level weighting and error localisation.} Weighting GRPO tokens by the teacher's log-ratio, as in RLSD
+\citep{yang2026rlsd}, transfers at $+0.08$ against $+0.10$ for plain GRPO on the same samples. On 262 problems on which all 8 rollouts
+fail, restarting generation at the token where the teacher disagrees most with a failed rollout rescues 21\% of the problems, against
+24\% for restarting from the beginning; the teacher therefore does not locate the error either.
+
+\paragraph{A meta-learned teacher step.} A further attempt trained the model so that one self-distillation step toward the
+conditioned teacher would raise the reward. Both variants collapsed, and the training log showed a negative cosine between the teacher
+gradient and the reward gradient. A diagnostic showed that the negative sign is an artefact of where the cosine was measured: after an
+inner step, the cosine drops for any step direction, including GRPO itself ($-0.26$ for the teacher step and $-0.10$ for a GRPO step,
+against $+0.06$ and $+0.15$ before the step). The collapse came instead from the update itself: the teacher step had a fixed norm
+larger than the GRPO step, and the finite-difference estimate of the second-order term was dominated by noise. Together, these
+results explain why neither method in the main text uses a teacher model.
+
+\section{Implementation details}
+\label{app:impl}
+
+\paragraph{Pair construction.} The counterfactual copy $\ytil$ is built from the text of $\ystar$ by a fixed rule. The rule collects
+the integers that appear inside math spans of $\ystar$ before the final \texttt{\textbackslash boxed\{\}} and removes those that also
+appear in the problem statement, so that only derived values remain as candidates. The rule then picks one or two candidates at random
+and replaces each value $n$ by $n+\delta$, with $\delta\in\{1,2,3\}$ for $n<3$ and $\delta\in\{-2,-1,1,2,3\}$ otherwise. Every other
+character of $\ystar$ is kept. A new copy is drawn for every problem at every rollout step, and a problem without a candidate value
+contributes no pair. The sign variant of Section~\ref{sec:exp-cf} flips one or two $+$ or $-$ signs inside math spans instead of
+changing a value. The placebo replaces one or two prose words of at least four letters, outside math spans and before the final
+answer, by other words of the same solution, so that the edit leaves the solution correct.
+
+\paragraph{Bounded pair loss.} Let $\bar\ell_\theta(y)$ denote the per-token average log-likelihood of $y$ under the current policy and
+$\bar\ell_0(y)$ the same quantity under the frozen initial model, obtained by disabling the LoRA adapter. The margin change is
+$h = [\bar\ell_\theta(\ystar) - \bar\ell_0(\ystar)] - [\bar\ell_\theta(\ytil) - \bar\ell_0(\ytil)]$, and the gradient of
+Equation~\eqref{eq:pair} is $-\sigma(-\beta h)\,\nabla_\theta h$. At $h=0$ the gradient equals half that of the linear loss $-h$, so
+$\lambda=0.2$ in the bounded loss matches the weight $0.1$ of the linear loss used in the pre-screen. Once the policy prefers $\ystar$
+over $\ytil$ by about $3/\beta$ nat per token more than the initial model does, the weight $\sigma(-\beta h)$ falls below $0.05$ and
+the pair term effectively stops (Figure~\ref{fig:cflength}b).
+
+\paragraph{Training loop of Protocol A.} Each rollout step samples 8 rollouts for each of 128 problems with vLLM and then trains on
+the GRPO loss and on the pair loss of the same 128 problems; one epoch over the 8,519 problems takes 66 rollout steps. The pair term
+adds two forward passes per pair under the policy and two under the frozen model, which raises the wall-clock time of a rollout step
+by about 2\% over GRPO with the same code (263\,s against 258\,s on one A100 40GB).
+
+\paragraph{Forced Prefix.} The prefix is cut from $\ystar$ at a step boundary: at most the first two steps, at most 96 tokens, and
+always before the final answer. Problems without a usable prefix (3\% of the training set) always train on 8 free rollouts. For a stuck
+problem, the update uses free rollouts 1--6 and the 2 prefix rollouts; the free rollouts and the prefix rollouts form two separate
+groups when the GRPO advantages are computed, so that free rollouts are not judged against easier, guided ones. The RL loss covers only
+tokens written by the model, and the SFT term covers only the prefix tokens, with weight $w$.
+
+% Danh sách ý tưởng thêm và câu hỏi cho nhóm: xem cuối draft_v0.md (không đưa vào LaTeX).
+
+\end{document}

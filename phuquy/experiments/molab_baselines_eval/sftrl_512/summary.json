@@ -1,0 +1,50 @@
+{
+  "model": "/home/phu-quynguyen-lam/hf/hub/models--PhuQuy23TNT1--capstone-curated-sft-seed1/snapshots/ad88fa44a40368dedc85c4bdb6f2d949f38df690/merged_bf16",
+  "adapter": "/home/phu-quynguyen-lam/hf/hub/models--PhuQuy23TNT1--capstone-curated-sft_rl-seed1/snapshots/dff155f11e674fe09bb5b440c6b67a2bedbacdc1/final_adapter",
+  "max_tokens": 512,
+  "n": 4,
+  "budget_includes_prompt": false,
+  "temperature": 0.6,
+  "sets": {
+    "aime24": {
+      "n_q": 30,
+      "mean": 0.0,
+      "std": 0.0,
+      "truncated_pct": 4.2,
+      "mean_tokens": 260.4
+    },
+    "amc23": {
+      "n_q": 40,
+      "mean": 11.2,
+      "std": 3.2,
+      "truncated_pct": 0.0,
+      "mean_tokens": 172.1
+    },
+    "math500": {
+      "n_q": 500,
+      "mean": 35.6,
+      "std": 0.9,
+      "truncated_pct": 0.7,
+      "mean_tokens": 129.2
+    },
+    "minerva_math": {
+      "n_q": 272,
+      "mean": 13.1,
+      "std": 1.5,
+      "truncated_pct": 0.3,
+      "mean_tokens": 154.7
+    },
+    "olympiadbench": {
+      "n_q": 675,
+      "mean": 8.0,
+      "std": 0.8,
+      "truncated_pct": 2.8,
+      "mean_tokens": 214.5
+    }
+  },
+  "DEV": 18.9,
+  "DEV_std": 0.5,
+  "TB": 13.6,
+  "TB_std": 0.6,
+  "truncated_pct": 1.6
+}
